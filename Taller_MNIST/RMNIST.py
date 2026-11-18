@@ -116,6 +116,7 @@ def obtener_modelos():
     return {
         "denso": {"modelo": denso, "precision": prec_denso, "parametros": denso.count_params()},
         "cnn": {"modelo": cnn, "precision": prec_cnn, "parametros": cnn.count_params()},
+        "test": (x_test, y_test),
     }
 
 
@@ -213,22 +214,51 @@ def ampliar(img28):
     return np.kron(img28, np.ones((10, 10), dtype="uint8"))
 
 
-def mapas_convolucion_1(modelo_cnn, img28):
-    """Salida de la primera convolución: un mapa 28x28 por cada uno de los 32 filtros,
-    acomodados en una cuadrícula de 4 filas x 8 columnas."""
-    submodelo = tf.keras.Model(
+FILAS, COLUMNAS = 8, 4  # cuadrícula para graficar los 32 filtros / mapas
+
+
+def submodelo_convolucion_1(modelo_cnn):
+    """Submodelo con la MISMA entrada del modelo entrenado y cuya salida es la
+    primera convolución. No se entrena: comparte los pesos del modelo original."""
+    return tf.keras.Model(
         inputs=modelo_cnn.inputs, outputs=modelo_cnn.get_layer("Convolucion_1").output
     )
+
+
+def kernels_convolucion_1(modelo_cnn):
+    """Matriz de filtros (kernels) aprendidos por la primera convolución.
+    Forma (3, 3, 1, 32): 32 filtros de 3x3 sobre 1 canal (escala de grises).
+    get_weights()[0] son los kernels; get_weights()[1] serían los sesgos."""
+    return modelo_cnn.get_layer("Convolucion_1").get_weights()[0]
+
+
+def mapas_convolucion_1(submodelo, img28):
+    """Salida de la primera convolución: un mapa 28x28 por cada uno de los 32 filtros,
+    acomodados en una cuadrícula de 8 filas x 4 columnas."""
     mapas = submodelo.predict(img28.reshape(1, 28, 28, 1).astype("float32"), verbose=0)[0]
-    filas, columnas, sep = 4, 8, 2
-    mosaico = np.full((filas * (28 + sep) - sep, columnas * (28 + sep) - sep), 255, "uint8")
+    sep = 2
+    mosaico = np.full((FILAS * (28 + sep) - sep, COLUMNAS * (28 + sep) - sep), 255, "uint8")
     for k in range(mapas.shape[-1]):
         m = mapas[:, :, k]
         m = (m / m.max() * 255) if m.max() > 0 else m
-        f, c = divmod(k, columnas)
+        f, c = divmod(k, COLUMNAS)
         y, x = f * (28 + sep), c * (28 + sep)
         mosaico[y:y + 28, x:x + 28] = m.astype("uint8")
     return np.kron(mosaico, np.ones((3, 3), dtype="uint8"))
+
+
+def figura_8x4(arreglos, titulo):
+    """Grafica 32 matrices 2D en 8 filas x 4 columnas (32 gráficas).
+    `arreglos` tiene forma (alto, ancho, 32)."""
+    fig, ejes = plt.subplots(FILAS, COLUMNAS, figsize=(4, 8))
+    for k, eje in enumerate(ejes.flat):
+        eje.imshow(arreglos[:, :, k], cmap="gray")
+        eje.set_title(f"{k + 1}", fontsize=7)
+        eje.axis("off")
+    fig.suptitle(titulo, fontsize=9)
+    fig.tight_layout()
+    plt.close(fig)  # gradio la dibuja; se cierra para no acumular figuras abiertas
+    return fig
 
 
 def ganador(conf):
@@ -256,6 +286,10 @@ def con_errores(n_salidas):
 
 def crear_interfaz(modelos):
     denso, cnn = modelos["denso"], modelos["cnn"]
+    x_test, y_test = modelos["test"]
+    submodelo = submodelo_convolucion_1(cnn["modelo"])
+    kernels = kernels_convolucion_1(cnn["modelo"])  # matriz de filtros (3, 3, 1, 32)
+    figura_kernels = figura_8x4(kernels[:, :, 0, :], "Kernels 3x3 de Convolucion_1")
 
     @con_errores(2)
     def pestana_densa(imagen):
@@ -268,7 +302,26 @@ def crear_interfaz(modelos):
         return (
             predecir_cnn(cnn["modelo"], img28),
             ampliar(img28),
-            mapas_convolucion_1(cnn["modelo"], img28),
+            mapas_convolucion_1(submodelo, img28),
+        )
+
+    def pestana_submodelo(indice):
+        indice = int(indice)
+        img28 = x_test[indice]
+        salida = submodelo.predict(
+            img28.reshape(1, 28, 28, 1).astype("float32"), verbose=0
+        )
+        digito, prob = ganador(predecir_cnn(cnn["modelo"], img28))
+        info = (
+            f"Imagen de test **#{indice}** · etiqueta real: **{y_test[indice]}** · "
+            f"la CNN predice: **{digito}** ({prob:.1%})\n\n"
+            f"- Forma de la salida del submodelo: `{salida.shape}`\n"
+            f"- Forma de la matriz de kernels: `{kernels.shape}`"
+        )
+        return (
+            ampliar(img28),
+            info,
+            figura_8x4(salida[0], f"Salida de Convolucion_1 (test #{indice})"),
         )
 
     @con_errores(4)
@@ -348,6 +401,28 @@ def crear_interfaz(modelos):
                     lbl_kd = gr.Label(num_top_classes=10, label="Red densa")
                     lbl_kc = gr.Label(num_top_classes=10, label="Red convolucional")
                 img_k.change(pestana_comparativa, img_k, [lbl_kd, lbl_kc, vista_k, resumen_k])
+
+            with gr.Tab("Submodelo y filtros"):
+                gr.Markdown(
+                    "Submodelo con la **misma entrada** de la red convolucional entrenada y "
+                    "cuya **salida es la primera convolución** (`Convolucion_1`).\n\n"
+                    "- **Mapas de características**: lo que produce cada uno de los 32 filtros "
+                    "al aplicarse a una imagen de test (cambian con la imagen).\n"
+                    "- **Kernels**: los 32 filtros 3x3 que aprendió la red (fijos tras entrenar)."
+                )
+                indice_s = gr.Slider(
+                    0, len(x_test) - 1, value=0, step=1, label="Índice de la imagen de test"
+                )
+                with gr.Row():
+                    vista_s = gr.Image(label="Imagen de test (28x28, ampliada)")
+                    info_s = gr.Markdown()
+                with gr.Row():
+                    mapas_s = gr.Plot(label="Salida de Convolucion_1: 32 mapas (8x4)")
+                    gr.Plot(value=figura_kernels, label="Kernels de Convolucion_1: 32 filtros (8x4)")
+                salidas_s = [vista_s, info_s, mapas_s]
+                indice_s.release(pestana_submodelo, indice_s, salidas_s)
+
+        interfaz.load(pestana_submodelo, indice_s, salidas_s)
 
     return interfaz
 
