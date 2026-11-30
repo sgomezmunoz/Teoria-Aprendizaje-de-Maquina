@@ -11,8 +11,14 @@ import gradio as gr
 from PIL import Image
 from scipy import ndimage
 
-RUTA_MODELO_DENSO = "modelo_mnist.keras"
-RUTA_MODELO_CNN = "modelo_mnist_cnn.keras"
+from regresion_series import construir_pestanas_regresion_series
+from agentes import construir_pestana_agentes
+
+# Rutas relativas a este archivo: funciona igual sin importar desde qué carpeta se ejecute
+CARPETA_PROYECTO = os.path.dirname(os.path.abspath(__file__))
+CARPETA_MODELOS = os.path.join(CARPETA_PROYECTO, "modelos")
+RUTA_MODELO_DENSO = os.path.join(CARPETA_MODELOS, "modelo_mnist.keras")
+RUTA_MODELO_CNN = os.path.join(CARPETA_MODELOS, "modelo_mnist_cnn.keras")
 EPOCAS = 30
 BATCH_SIZE = 32
 VALIDACION = 0.2  # 20% del entrenamiento se reserva para validar (como en el Colab)
@@ -29,7 +35,7 @@ def cargar_datos():
     # Guardar un ejemplo del dataset como imagen
     plt.imshow(x_train[0], cmap="gray")
     plt.title(f"Ejemplo de MNIST (etiqueta: {y_train[0]})")
-    plt.savefig("ejemplo_mnist.png")
+    plt.savefig(os.path.join(CARPETA_PROYECTO, "ejemplo_mnist.png"))
     plt.close()
 
     return (x_train, y_train), (x_test, y_test)
@@ -94,6 +100,7 @@ def obtener_modelo(nombre, ruta, crear, x_train, y_train, x_test, y_test):
             x_train, y_train,
             epochs=EPOCAS, batch_size=BATCH_SIZE, validation_split=VALIDACION,
         )
+        os.makedirs(CARPETA_MODELOS, exist_ok=True)
         modelo.save(ruta)
         print(f"[{nombre}] Modelo guardado en {ruta}")
 
@@ -356,9 +363,9 @@ def crear_interfaz(modelos):
         f"| Precisión en prueba (10.000 imágenes) | {denso['precision']:.2%} | {cnn['precision']:.2%} |"
     )
 
-    with gr.Blocks(title="Reconocedor de dígitos MNIST") as interfaz:
+    with gr.Blocks(title="Teoría de Aprendizaje de Máquina", **opciones_tema(gr.Blocks)) as interfaz:
         gr.Markdown(
-            "# Reconocedor de dígitos escritos a mano (MNIST)\n"
+            "# Proyecto local\n"
             "Sube una foto de un solo dígito, preferiblemente con trazo grueso "
             "y oscuro sobre fondo claro."
         )
@@ -422,7 +429,14 @@ def crear_interfaz(modelos):
                 salidas_s = [vista_s, info_s, mapas_s]
                 indice_s.release(pestana_submodelo, indice_s, salidas_s)
 
+            # Pestañas de las últimas clases (módulos aparte)
+            cargadores = construir_pestanas_regresion_series()
+            construir_pestana_agentes()
+
         interfaz.load(pestana_submodelo, indice_s, salidas_s)
+        # Si ya hay modelos de regresión/series guardados, mostrar sus resultados al abrir
+        for funcion, entradas, salidas in cargadores.values():
+            interfaz.load(funcion, entradas, salidas)
 
     return interfaz
 
@@ -430,7 +444,53 @@ def crear_interfaz(modelos):
 # ------------------------------------------------------------
 # 6. Programa principal
 # ------------------------------------------------------------
+# Gradio sigue el modo oscuro del sistema; este script fuerza el tema claro
+# recargando la página con ?__theme=light.
+JS_TEMA_CLARO = """
+function temaClaro() {
+    const url = new URL(window.location);
+    if (url.searchParams.get('__theme') !== 'light') {
+        url.searchParams.set('__theme', 'light');
+        window.location.href = url.href;
+    }
+}
+"""
+
+
+def tema_claro():
+    """Tema claro con letra grande y contraste entre el fondo de la página
+    (gris azulado), los recuadros (blanco con borde y sombra), sus etiquetas
+    (azul suave) y las entradas (gris muy claro)."""
+    return gr.themes.Default(
+        primary_hue="blue", neutral_hue="slate", text_size=gr.themes.sizes.text_lg
+    ).set(
+        body_background_fill="*neutral_200",
+        background_fill_secondary="*neutral_100",
+        block_background_fill="white",
+        block_border_color="*neutral_300",
+        block_border_width="1px",
+        block_shadow="0 2px 6px rgba(15, 23, 42, 0.12)",
+        block_label_background_fill="*primary_100",
+        block_label_text_color="*primary_800",
+        block_title_text_color="*primary_800",
+        input_background_fill="*neutral_50",
+        input_border_color="*neutral_300",
+    )
+
+
+def opciones_tema(funcion):
+    """Tema claro y JS para Blocks (Gradio 4/5) o launch (Gradio 6+),
+    según cuál de los dos acepte esos parámetros."""
+    import inspect
+    parametros = inspect.signature(funcion).parameters
+    if "js" in parametros and "theme" in parametros:
+        return {"theme": tema_claro(), "js": JS_TEMA_CLARO}
+    return {}
+
+
 if __name__ == "__main__":
     modelos = obtener_modelos()
     interfaz = crear_interfaz(modelos)
-    interfaz.launch(inbrowser=True)  # abre http://127.0.0.1:7860 en el navegador
+    # En Gradio 6 el tema va en launch; en versiones anteriores ya quedó en Blocks
+    opciones = {} if opciones_tema(gr.Blocks) else opciones_tema(interfaz.launch)
+    interfaz.launch(inbrowser=True, **opciones)  # abre http://127.0.0.1:7860 en el navegador

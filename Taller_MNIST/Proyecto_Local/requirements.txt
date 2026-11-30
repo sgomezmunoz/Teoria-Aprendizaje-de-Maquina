@@ -1,0 +1,19 @@
+# Redes densa/convolucional, regresión y series de tiempo
+tensorflow
+gradio
+numpy
+scipy
+pillow
+matplotlib
+scikit-learn
+
+# Agentes (Ollama + LangChain). El cuaderno usa LangChain 0.2, pero esa versión no
+# instala en Python 3.13+; la 0.3 mantiene las mismas funciones (probado con Python 3.13).
+langchain>=0.3,<0.4
+langchain-community>=0.3,<0.4
+langchain-experimental>=0.3,<0.4
+langchain-ollama>=0.2,<0.4
+chromadb
+pypdf
+pandas
+tabulate
