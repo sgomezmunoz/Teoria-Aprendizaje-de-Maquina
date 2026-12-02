@@ -11,8 +11,11 @@ y Ollama corriendo (por defecto en http://localhost:11434) con los modelos:
     ollama pull llama3.2:1b
     ollama pull nomic-embed-text
 """
+import functools
+import hashlib
 import json
 import os
+import shutil
 import traceback
 import urllib.request
 import uuid
@@ -30,6 +33,7 @@ def _url_ollama():
 OLLAMA_URL = _url_ollama()
 MODELO_CHAT = "llama3.2:1b"
 MODELO_EMBEDDINGS = "nomic-embed-text"
+CARPETA_INDICES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "indices_rag")
 N_CHUNKS_CLASICO = 4   # el agente clásico solo ve los primeros fragmentos
 K_FRAGMENTOS = 4       # fragmentos que recupera el RAG
 MODOS = ["LLM solo", "Agente clásico", "RAG", "Agentic RAG"]
@@ -42,6 +46,7 @@ _documento = {"chroma": None, "fragmentos": [], "descripcion": "", "nombre": ""}
 
 def con_errores(fn):
     """Convierte cualquier error en un mensaje visible en la web."""
+    @functools.wraps(fn)  # conserva la firma para que Gradio inyecte gr.Progress
     def envoltura(*args):
         try:
             return fn(*args)
@@ -92,7 +97,7 @@ def crear_embeddings():
 # ------------------------------------------------------------
 # 2. Cargar el PDF con su descripción (último bloque del cuaderno)
 # ------------------------------------------------------------
-def cargar_pdf(archivo, descripcion):
+def cargar_pdf(archivo, descripcion, progreso=gr.Progress()):
     if not descripcion or not descripcion.strip():
         raise gr.Error("La descripción no puede estar vacía: escribí para qué sirve el documento.")
     if archivo is None:
@@ -112,12 +117,30 @@ def cargar_pdf(archivo, descripcion):
     if not fragmentos:
         raise gr.Error("No se pudo extraer texto del PDF (¿es una imagen escaneada?).")
 
-    # Base vectorial en memoria: cada fragmento se convierte en un embedding externo.
-    # Nombre único para no mezclar documentos cargados antes.
-    chroma = Chroma.from_documents(
-        documents=fragmentos, embedding=crear_embeddings(),
-        collection_name=f"documento_{uuid.uuid4().hex[:8]}",
-    )
+    # Base vectorial: cada fragmento se convierte en un embedding (en CPU tarda ~0,6 s por
+    # fragmento). Se procesa por lotes con barra de progreso y se guarda en disco por hash
+    # del PDF, así la segunda vez que se carga el mismo documento es instantáneo.
+    with open(ruta, "rb") as f:
+        huella = hashlib.sha256(f.read()).hexdigest()[:16]
+    carpeta = os.path.join(CARPETA_INDICES, f"{huella}_{len(fragmentos)}")
+    nombre_coleccion = f"doc_{huella}"
+    emb = crear_embeddings()
+    marca = os.path.join(carpeta, "COMPLETO")  # evita reutilizar un índice a medio calcular
+    if os.path.exists(marca):
+        progreso(0.9, desc="Índice ya calculado: cargándolo del disco")
+        chroma = Chroma(collection_name=nombre_coleccion, embedding_function=emb,
+                        persist_directory=carpeta)
+    else:
+        shutil.rmtree(carpeta, ignore_errors=True)
+        chroma = Chroma(collection_name=nombre_coleccion, embedding_function=emb,
+                        persist_directory=carpeta)
+        lote = 16
+        for i in range(0, len(fragmentos), lote):
+            progreso(i / len(fragmentos),
+                     desc=f"Calculando embeddings: {i}/{len(fragmentos)} fragmentos")
+            chroma.add_documents(fragmentos[i:i + lote])
+        with open(marca, "w") as f:
+            f.write("ok")
     _documento.update(chroma=chroma, fragmentos=fragmentos,
                       descripcion=descripcion.strip(), nombre=os.path.basename(ruta))
     return (f"✅ **{_documento['nombre']}** cargado: {len(paginas)} páginas → "
@@ -176,8 +199,16 @@ def responder(pregunta, modo, modelo):
 
     # StructuredTool: el modelo ve un parámetro con nombre ("consulta"), más fácil de
     # usar para los modelos pequeños que el genérico "__arg1" de Tool
+    # Los modelos pequeños a veces llaman a la herramienta con argumentos mal formados
+    # (p. ej. {'function': ...} en vez de {'consulta': ...}). Se tolera: sin consulta
+    # válida se busca con la pregunta del usuario, y si aun así falla el error vuelve al
+    # modelo como texto en vez de romper la interfaz.
+    def buscar(consulta: str = "") -> str:
+        return buscar_documentos(consulta.strip() if isinstance(consulta, str) and consulta.strip()
+                                 else pregunta)
+
     herramienta = StructuredTool.from_function(
-        func=buscar_documentos,
+        func=buscar, handle_validation_error=True, handle_tool_error=True,
         name="BUSCADOR_DOCUMENTO",
         description=f" usa este documento para: {_documento['descripcion']} ",
     )
@@ -194,11 +225,22 @@ def responder(pregunta, modo, modelo):
         f"**Paso {i}:** herramienta `{accion.tool}` con la consulta *{accion.tool_input}*\n\n{obs[:800]}…"
         for i, (accion, obs) in enumerate(resultado["intermediate_steps"], 1)
     ]
-    return resultado["output"], "\n\n---\n\n".join(pasos) or (
-        "*(el agente decidió no usar la herramienta. Los modelos pequeños a veces escriben "
-        "la llamada como texto en vez de ejecutarla; probá con otro modelo, por ejemplo "
-        "`qwen2.5:1.5b` o `llama3.2:3b`.)*"
-    )
+    if pasos:
+        return resultado["output"], "\n\n---\n\n".join(pasos)
+
+    # El modelo no ejecutó la herramienta (los modelos pequeños suelen escribir la llamada
+    # como texto). Se hace una búsqueda de respaldo con la pregunta para no responder a ciegas.
+    fragmentos = buscar_documentos(pregunta)
+    final = llm.invoke(
+        f"Responde en español usando solo este contexto del documento "
+        f"({_documento['descripcion']}).\n\nContexto:\n{fragmentos}\n\nPregunta: {pregunta}"
+    ).content
+    aviso = ("⚠️ **El modelo no llamó a la herramienta** (los modelos pequeños suelen escribir la "
+             "llamada como texto en vez de ejecutarla), así que se hizo una búsqueda de respaldo "
+             "con tu pregunta: en este caso el resultado equivale a RAG, no es agéntico. "
+             "Para ver el comportamiento agéntico real probá un modelo más grande, por ejemplo "
+             "`llama3.2:3b`.\n\n---\n\n")
+    return final, aviso + fragmentos[:2000] + "…"
 
 
 # ------------------------------------------------------------
