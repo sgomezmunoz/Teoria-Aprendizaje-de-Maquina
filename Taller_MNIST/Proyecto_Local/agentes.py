@@ -1,24 +1,25 @@
 """Pestaña de Agentes para la interfaz local (PROYECTO_LOCAL.py).
 
 Trae a la interfaz el cuaderno Agentes_local_TAM_Ultima_Clase.ipynb: LangChain con
-modelos locales de Ollama. Compara cuatro formas de responder sobre un PDF que sube el
-usuario (LLM solo, agente clásico, RAG y Agentic RAG) y un agente de Pandas.
+modelos locales de Ollama. Responde preguntas sobre un PDF que sube el usuario con un
+arnés (filtros deterministas) que obliga al modelo a contestar solo con el contenido del PDF.
 
 Requisitos (el cuaderno usa LangChain 0.2; aquí 0.3, que también instala en Python 3.13+):
     pip install "langchain>=0.3,<0.4" "langchain-community>=0.3,<0.4" \
-        "langchain-experimental>=0.3,<0.4" "langchain-ollama>=0.2,<0.4" chromadb pypdf pandas tabulate
+        "langchain-ollama>=0.2,<0.4" chromadb pypdf
 y Ollama corriendo (por defecto en http://localhost:11434) con los modelos:
-    ollama pull llama3.2:1b
+    ollama pull qwen2.5:1.5b
     ollama pull nomic-embed-text
 """
 import functools
 import hashlib
 import json
 import os
+import re
 import shutil
 import traceback
+import unicodedata
 import urllib.request
-import uuid
 
 import gradio as gr
 
@@ -31,14 +32,17 @@ def _url_ollama():
 
 
 OLLAMA_URL = _url_ollama()
-MODELO_CHAT = "llama3.2:1b"
 MODELO_EMBEDDINGS = "nomic-embed-text"
 CARPETA_INDICES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "indices_rag")
-N_CHUNKS_CLASICO = 4   # el agente clásico solo ve los primeros fragmentos
+MODELO_RAG = "qwen2.5:1.5b"  # llama3.2:1b responde "no hay información" a todo con este arnés
 K_FRAGMENTOS = 4       # fragmentos que recupera el RAG
-MODOS = ["LLM solo", "Agente clásico", "RAG", "Agentic RAG"]
+# Arnés (harness) del RAG: umbrales calibrados con nomic-embed-text y distancia coseno
+UMBRAL_DISTANCIA = 0.46   # fragmento más cercano más lejos que esto => fuera del tema
+MIN_TERMINOS = 0.5        # fracción de términos de la pregunta que deben aparecer en el contexto
+MIN_SOPORTE = 0.7         # fracción de términos de la respuesta respaldados por el contexto
+SIN_INFORMACION = "No tengo información sobre esto en el documento cargado."
 PAQUETES = ('python -m pip install "langchain>=0.3,<0.4" "langchain-community>=0.3,<0.4" '
-            '"langchain-experimental>=0.3,<0.4" "langchain-ollama>=0.2,<0.4" chromadb pypdf pandas tabulate')
+            '"langchain-ollama>=0.2,<0.4" chromadb pypdf')
 
 # Documento cargado (la app es local y de un solo usuario)
 _documento = {"chroma": None, "fragmentos": [], "descripcion": "", "nombre": ""}
@@ -76,17 +80,17 @@ def verificar_conexion():
         return (f"❌ No se pudo conectar con Ollama en `{OLLAMA_URL}` ({e}). "
                 "Abrí una terminal y ejecutá `ollama serve`.", gr.update())
     chat = [m for m in modelos if "embed" not in m]
-    faltan = [m for m in (MODELO_CHAT, MODELO_EMBEDDINGS)
+    faltan = [m for m in (MODELO_RAG, MODELO_EMBEDDINGS)
               if m not in modelos and f"{m}:latest" not in modelos]
     aviso = f"\n\n⚠️ Faltan modelos: {', '.join(f'`ollama pull {m}`' for m in faltan)}" if faltan else ""
-    valor = MODELO_CHAT if MODELO_CHAT in chat else (chat[0] if chat else None)
+    valor = MODELO_RAG if MODELO_RAG in chat else (chat[0] if chat else None)
     return (f"✅ Ollama conectado en `{OLLAMA_URL}`. Modelos: {', '.join(modelos)}{aviso}",
             gr.update(choices=chat, value=valor))
 
 
-def crear_llm(modelo):
+def crear_llm(modelo, temperatura=0.1):
     from langchain_ollama import ChatOllama
-    return ChatOllama(model=modelo or MODELO_CHAT, temperature=0.1, base_url=OLLAMA_URL)
+    return ChatOllama(model=modelo or MODELO_RAG, temperature=temperatura, base_url=OLLAMA_URL)
 
 
 def crear_embeddings():
@@ -122,18 +126,18 @@ def cargar_pdf(archivo, descripcion, progreso=gr.Progress()):
     # del PDF, así la segunda vez que se carga el mismo documento es instantáneo.
     with open(ruta, "rb") as f:
         huella = hashlib.sha256(f.read()).hexdigest()[:16]
-    carpeta = os.path.join(CARPETA_INDICES, f"{huella}_{len(fragmentos)}")
+    carpeta = os.path.join(CARPETA_INDICES, f"v2_{huella}_{len(fragmentos)}")  # v2: distancia coseno
     nombre_coleccion = f"doc_{huella}"
     emb = crear_embeddings()
     marca = os.path.join(carpeta, "COMPLETO")  # evita reutilizar un índice a medio calcular
     if os.path.exists(marca):
         progreso(0.9, desc="Índice ya calculado: cargándolo del disco")
         chroma = Chroma(collection_name=nombre_coleccion, embedding_function=emb,
-                        persist_directory=carpeta)
+                        persist_directory=carpeta, collection_metadata={"hnsw:space": "cosine"})
     else:
         shutil.rmtree(carpeta, ignore_errors=True)
         chroma = Chroma(collection_name=nombre_coleccion, embedding_function=emb,
-                        persist_directory=carpeta)
+                        persist_directory=carpeta, collection_metadata={"hnsw:space": "cosine"})
         lote = 16
         for i in range(0, len(fragmentos), lote):
             progreso(i / len(fragmentos),
@@ -160,134 +164,95 @@ def mostrar_fragmentos(docs):
 
 
 # ------------------------------------------------------------
-# 3. Las cuatro formas de responder
+# 3. RAG con arnés: solo responde lo que está en el PDF
 # ------------------------------------------------------------
-def responder(pregunta, modo, modelo):
+# Un modelo pequeño no obedece de forma fiable "responde solo con el documento". Por eso el
+# arnés no depende del prompt: tres filtros deterministas rodean al modelo.
+#   1. Distancia: si ni el fragmento más cercano se parece a la pregunta, se rechaza.
+#   2. Términos: los términos clave de la pregunta deben aparecer en los fragmentos
+#      recuperados (rechaza temas cercanos pero ausentes, p. ej. "MOSFET" si el PDF no lo trae).
+#   3. Soporte: los términos de la respuesta deben estar en los fragmentos; si el modelo
+#      agregó datos propios, se descarta su respuesta.
+PALABRAS_VACIAS = set(
+    "que es un una el la los las de del en y a para por con como cual cuales cuanto cuantos "
+    "cuantas quien quienes se su sus lo al o e son tiene tienen hay dice dicen sobre acerca "
+    "funciona sirve significa define establece segun ser esta este esto estos estas".split()
+)
+PROMPT_RAG = """Responde la PREGUNTA usando SOLO el CONTEXTO. No agregues datos que no estén en el contexto.
+Si el contexto no contiene la respuesta, responde exactamente: NO_HAY_INFORMACION
+
+CONTEXTO:
+{contexto}
+
+PREGUNTA: {pregunta}
+
+RESPUESTA:"""
+
+
+def _normalizar(texto):
+    """Minúsculas, sin tildes ni signos: para comparar texto de forma tolerante."""
+    texto = unicodedata.normalize("NFD", texto.lower())
+    texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
+    return re.sub(r"[^a-z0-9]+", " ", texto).strip()
+
+
+def _terminos(texto, min_largo=3):
+    return [w for w in _normalizar(texto).split() if w not in PALABRAS_VACIAS and len(w) >= min_largo]
+
+
+def _fraccion_en_contexto(texto, contexto, min_largo=3):
+    """Fracción de términos de `texto` que aparecen (por raíz de 5 letras) en `contexto`."""
+    terminos, base = _terminos(texto, min_largo), _normalizar(contexto)
+    if not terminos:
+        return None
+    return sum(1 for w in terminos if w[:5] in base) / len(terminos)
+
+
+def rag_con_arnes(pregunta, llm, chroma, umbral=UMBRAL_DISTANCIA):
+    """Devuelve (respuesta, detalle, aceptada). Pura lógica: no depende de Gradio."""
+    encontrados = chroma.similarity_search_with_score(pregunta, k=K_FRAGMENTOS)
+    distancia = encontrados[0][1]
+    fuentes = mostrar_fragmentos([d for d, _ in encontrados])
+    if distancia > umbral:
+        return SIN_INFORMACION, (f"🛑 Filtro 1 (distancia): el fragmento más cercano está a "
+                                 f"{distancia:.2f} > {umbral:.2f}; la pregunta no trata del documento."), False
+    contexto = "\n\n".join(d.page_content for d, _ in encontrados)
+
+    cobertura = _fraccion_en_contexto(pregunta, contexto)
+    if cobertura is not None and cobertura < MIN_TERMINOS:
+        return SIN_INFORMACION, (f"🛑 Filtro 2 (términos): solo {cobertura:.0%} de los términos de la "
+                                 f"pregunta aparecen en los fragmentos recuperados.\n\n{fuentes}"), False
+
+    crudo = llm.invoke(PROMPT_RAG.format(contexto=contexto, pregunta=pregunta)).content.strip()
+    if "NO_HAY_INFORMACION" in crudo.upper().replace(" ", "_") or not crudo:
+        return SIN_INFORMACION, (f"🛑 El modelo indicó que el contexto no contiene la respuesta. Si el dato sí está en el PDF, "
+                                 f"el modelo es demasiado pequeño para el arnés (`llama3.2:1b` lo hace siempre): "
+                                 f"probá `{MODELO_RAG}`.\n\n{fuentes}"), False
+
+    # Respuestas cortas o simbólicas (p. ej. "-Rf/R1"): términos de 2 letras; sin términos, se
+    # exige que el texto completo aparezca en el contexto.
+    soporte = _fraccion_en_contexto(crudo, contexto, min_largo=2)
+    if soporte is None:
+        soporte = 1.0 if _normalizar(crudo) in _normalizar(contexto) else 0.0
+    if soporte < MIN_SOPORTE:
+        return SIN_INFORMACION, (f"🛑 Filtro 3 (soporte): solo {soporte:.0%} de los términos de la respuesta "
+                                 f"del modelo están en el documento, así que se descartó.\n\n{fuentes}"), False
+    return crudo, (f"✅ Distancia {distancia:.2f} · términos {cobertura if cobertura is not None else 1:.0%} · "
+                   f"soporte {soporte:.0%}\n\n{fuentes}"), True
+
+
+def responder(pregunta, modelo):
     if not pregunta or not pregunta.strip():
         raise gr.Error("Escribí una pregunta.")
-    if modo != "LLM solo" and _documento["chroma"] is None:
+    if _documento["chroma"] is None:
         raise gr.Error("Primero cargá un PDF con su descripción.")
-    llm = crear_llm(modelo)
-
-    if modo == "LLM solo":
-        # Solo el conocimiento interno del modelo (sus embeddings internos)
-        return llm.invoke(pregunta).content, "*(no usa el documento)*"
-
-    if modo == "Agente clásico":
-        # Sin búsqueda vectorial: se le pasan directamente los primeros fragmentos
-        from langchain.chains.question_answering import load_qa_chain
-        docs = _documento["fragmentos"][:N_CHUNKS_CLASICO]
-        cadena = load_qa_chain(llm=llm, chain_type="stuff")
-        respuesta = cadena.invoke({"input_documents": docs, "question": pregunta})["output_text"]
-        return respuesta, mostrar_fragmentos(docs)
-
-    if modo == "RAG":
-        # Recupera los K fragmentos más parecidos a la pregunta y responde con ellos
-        from langchain.chains import RetrievalQA
-        cadena = RetrievalQA.from_chain_type(
-            llm=llm, chain_type="stuff",
-            retriever=_documento["chroma"].as_retriever(search_kwargs={"k": K_FRAGMENTOS}),
-            return_source_documents=True,
-        )
-        resultado = cadena.invoke({"query": pregunta})
-        return resultado["result"], mostrar_fragmentos(resultado["source_documents"])
-
-    # Agentic RAG: el modelo DECIDE si usa la herramienta de búsqueda y con qué consulta
-    from langchain.agents import AgentExecutor, create_tool_calling_agent
-    from langchain_core.prompts import ChatPromptTemplate
-    from langchain_core.tools import StructuredTool
-
-    # StructuredTool: el modelo ve un parámetro con nombre ("consulta"), más fácil de
-    # usar para los modelos pequeños que el genérico "__arg1" de Tool
-    # Los modelos pequeños a veces llaman a la herramienta con argumentos mal formados
-    # (p. ej. {'function': ...} en vez de {'consulta': ...}). Se tolera: sin consulta
-    # válida se busca con la pregunta del usuario, y si aun así falla el error vuelve al
-    # modelo como texto en vez de romper la interfaz.
-    def buscar(consulta: str = "") -> str:
-        return buscar_documentos(consulta.strip() if isinstance(consulta, str) and consulta.strip()
-                                 else pregunta)
-
-    herramienta = StructuredTool.from_function(
-        func=buscar, handle_validation_error=True, handle_tool_error=True,
-        name="BUSCADOR_DOCUMENTO",
-        description=f" usa este documento para: {_documento['descripcion']} ",
-    )
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", "Responde en español. Usa las herramientas cuando necesites información del documento. "
-                   f"El documento disponible trata de: {_documento['descripcion']}."),
-        ("human", "{input}"), ("placeholder", "{agent_scratchpad}"),
-    ])
-    agente = create_tool_calling_agent(llm, [herramienta], prompt)
-    ejecutor = AgentExecutor(agent=agente, tools=[herramienta], max_iterations=4,
-                             handle_parsing_errors=True, return_intermediate_steps=True)
-    resultado = ejecutor.invoke({"input": pregunta})
-    pasos = [
-        f"**Paso {i}:** herramienta `{accion.tool}` con la consulta *{accion.tool_input}*\n\n{obs[:800]}…"
-        for i, (accion, obs) in enumerate(resultado["intermediate_steps"], 1)
-    ]
-    if pasos:
-        return resultado["output"], "\n\n---\n\n".join(pasos)
-
-    # El modelo no ejecutó la herramienta (los modelos pequeños suelen escribir la llamada
-    # como texto). Se hace una búsqueda de respaldo con la pregunta para no responder a ciegas.
-    fragmentos = buscar_documentos(pregunta)
-    final = llm.invoke(
-        f"Responde en español usando solo este contexto del documento "
-        f"({_documento['descripcion']}).\n\nContexto:\n{fragmentos}\n\nPregunta: {pregunta}"
-    ).content
-    aviso = ("⚠️ **El modelo no llamó a la herramienta** (los modelos pequeños suelen escribir la "
-             "llamada como texto en vez de ejecutarla), así que se hizo una búsqueda de respaldo "
-             "con tu pregunta: en este caso el resultado equivale a RAG, no es agéntico. "
-             "Para ver el comportamiento agéntico real probá un modelo más grande, por ejemplo "
-             "`llama3.2:3b`.\n\n---\n\n")
-    return final, aviso + fragmentos[:2000] + "…"
+    llm = crear_llm(modelo or MODELO_RAG, temperatura=0)
+    respuesta, detalle, _ = rag_con_arnes(pregunta.strip(), llm, _documento["chroma"])
+    return respuesta, detalle
 
 
 # ------------------------------------------------------------
-# 4. Agente de Pandas
-# ------------------------------------------------------------
-def tabla_ejemplo():
-    import pandas as pd
-    return pd.DataFrame({
-        "producto": ["A", "B", "C", "D"],
-        "ventas": [120, 340, 230, 410],
-        "costos": [60, 200, 120, 300],
-    })
-
-
-def leer_tabla(archivo_csv):
-    import pandas as pd
-    if archivo_csv is None:
-        return tabla_ejemplo()
-    return pd.read_csv(archivo_csv if isinstance(archivo_csv, str) else archivo_csv.name)
-
-
-def preguntar_pandas(pregunta, archivo_csv, modelo):
-    if not pregunta or not pregunta.strip():
-        raise gr.Error("Escribí una pregunta sobre la tabla.")
-    from langchain_experimental.agents import create_pandas_dataframe_agent
-
-    tabla = leer_tabla(archivo_csv)
-    agente = create_pandas_dataframe_agent(
-        crear_llm(modelo), tabla,
-        agent_type="tool-calling",
-        allow_dangerous_code=True,   # ejecuta el Python que genera el modelo
-        include_df_in_prompt=True,
-        number_of_head_rows=5,
-        max_iterations=5,
-        return_intermediate_steps=True,
-        agent_executor_kwargs={"handle_parsing_errors": True},
-    )
-    resultado = agente.invoke({"input": pregunta})
-    codigo = [
-        f"```python\n{accion.tool_input.get('query', accion.tool_input) if isinstance(accion.tool_input, dict) else accion.tool_input}\n```\nResultado: `{str(obs)[:300]}`"
-        for accion, obs in resultado.get("intermediate_steps", [])
-    ]
-    return resultado["output"], "\n\n".join(codigo) or "*(el agente no ejecutó código)*"
-
-
-# ------------------------------------------------------------
-# 5. Interfaz
+# 4. Interfaz
 # ------------------------------------------------------------
 def construir_pestana_agentes():
     """Crea la pestaña "Agentes". Debe llamarse dentro de un bloque `with gr.Tabs():`.
@@ -295,54 +260,30 @@ def construir_pestana_agentes():
     with gr.Tab("Agentes"):
         gr.Markdown(
             "## Agentes con modelos de lenguaje locales (Ollama + LangChain)\n"
-            "1. **Verificá la conexión** con Ollama y elegí el modelo.\n"
-            "2. **Subí un PDF** y escribí su descripción (obligatoria): el Agentic RAG la usa "
-            "para decidir cuándo consultar el documento.\n"
-            "3. **Preguntá** y compará las cuatro formas de responder: *LLM solo* (sin documento), "
-            "*Agente clásico* (primeros fragmentos, sin búsqueda), *RAG* (búsqueda por embeddings "
-            "en Chroma) y *Agentic RAG* (el modelo decide si usa la herramienta de búsqueda)."
+            "1. **Verificá la conexión** con Ollama.\n"
+            "2. **Subí un PDF** y escribí su descripción (obligatoria).\n"
+            "3. **Preguntá**: el asistente responde **solo** con lo que dice el documento; si la "
+            "respuesta no está, contesta que no tiene información."
         )
-        with gr.Row():
-            btn_conexion = gr.Button("Verificar conexión")
-            modelo = gr.Dropdown([MODELO_CHAT], value=MODELO_CHAT, label="Modelo de chat",
-                                 allow_custom_value=True)
+        btn_conexion = gr.Button("Verificar conexión")
         estado_conexion = gr.Markdown()
 
-        with gr.Tab("Documento (RAG)"):
-            with gr.Row():
-                pdf = gr.File(label="PDF", file_types=[".pdf"])
-                with gr.Column():
-                    descripcion = gr.Textbox(label="Descripción del documento (obligatoria)",
-                                             placeholder="Ej.: reglamento técnico de instalaciones eléctricas (RETIE)")
-                    btn_pdf = gr.Button("Cargar documento", variant="primary")
-            estado_pdf = gr.Markdown()
-            pregunta = gr.Textbox(label="Pregunta")
-            modo = gr.Radio(MODOS, value="RAG", label="Forma de responder")
-            btn_preguntar = gr.Button("Preguntar", variant="primary")
-            respuesta = gr.Markdown(label="Respuesta")
-            with gr.Accordion("Fragmentos / pasos que usó", open=False):
-                contexto = gr.Markdown()
+        with gr.Row():
+            pdf = gr.File(label="PDF", file_types=[".pdf"])
+            with gr.Column():
+                descripcion = gr.Textbox(label="Descripción del documento (obligatoria)",
+                                         placeholder="Ej.: reglamento técnico de instalaciones eléctricas (RETIE)")
+                btn_pdf = gr.Button("Cargar documento", variant="primary")
+        estado_pdf = gr.Markdown()
+        modelo_rag = gr.Dropdown([MODELO_RAG], value=MODELO_RAG,
+                                 label="Modelo para el documento (recomendado: qwen2.5:1.5b)",
+                                 allow_custom_value=True)
+        pregunta = gr.Textbox(label="Pregunta sobre el documento")
+        btn_preguntar = gr.Button("Preguntar", variant="primary")
+        respuesta = gr.Markdown(label="Respuesta")
+        with gr.Accordion("Verificación del arnés y fragmentos usados", open=False):
+            contexto = gr.Markdown()
 
-        with gr.Tab("Agente de Pandas"):
-            gr.Markdown(
-                "⚠️ **El agente ejecuta código Python generado por el modelo.** Usalo solo con "
-                "datos de prueba, sin credenciales ni archivos personales. Los modelos pequeños "
-                "pueden fallar al llamar herramientas; para comparar probá otro modelo local "
-                "compatible con *tools* (por ejemplo `ollama pull llama3.2:3b`)."
-            )
-            csv = gr.File(label="CSV (opcional; si no subís nada se usa la tabla de ejemplo)",
-                          file_types=[".csv"])
-            vista_tabla = gr.Dataframe(value=tabla_ejemplo, label="Tabla", interactive=False)
-            pregunta_p = gr.Textbox(label="Pregunta sobre la tabla",
-                                    value="¿Qué producto tiene el mayor margen (ventas - costos) y cuánto es?")
-            btn_pandas = gr.Button("Preguntar al agente", variant="primary")
-            respuesta_p = gr.Markdown()
-            with gr.Accordion("Código que ejecutó el agente", open=False):
-                codigo_p = gr.Markdown()
-
-        btn_conexion.click(verificar_conexion, None, [estado_conexion, modelo])
+        btn_conexion.click(verificar_conexion, None, [estado_conexion, modelo_rag])
         btn_pdf.click(con_errores(cargar_pdf), [pdf, descripcion], estado_pdf)
-        btn_preguntar.click(con_errores(responder), [pregunta, modo, modelo], [respuesta, contexto])
-        csv.change(con_errores(leer_tabla), csv, vista_tabla)
-        btn_pandas.click(con_errores(preguntar_pandas), [pregunta_p, csv, modelo],
-                         [respuesta_p, codigo_p])
+        btn_preguntar.click(con_errores(responder), [pregunta, modelo_rag], [respuesta, contexto])

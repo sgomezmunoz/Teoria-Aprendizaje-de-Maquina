@@ -14,7 +14,7 @@ Esta carpeta tiene dos partes separadas:
 | `COLAB_MNIST.ipynb` | Red densa para reconocer dígitos de MNIST. |
 | `RED_DENSA_CONVOLUCIONAL.ipynb` | Red densa vs. red convolucional, submodelo de la primera convolución y sus filtros. |
 | `RED_DENSA_CONVOLUCIONAL_SERIES_TIEMPO.ipynb` | Lo anterior más regresión de un coseno y predicción de series de tiempo (DNN, RNN, LSTM, GRU). |
-| `Agentes_local_TAM_Ultima_Clase.ipynb` | Agentes con LangChain y Ollama: agente clásico, RAG, Agentic RAG y agente de pandas. |
+| `Agentes_local_TAM_Ultima_Clase.ipynb` | Agentes con LangChain y Ollama: agente clásico, RAG, Agentic RAG. |
 
 ## Proyecto local
 
@@ -23,7 +23,7 @@ Esta carpeta tiene dos partes separadas:
 - **Red densa**, **Red convolucional** y **Comparativa**: reconocen un dígito subido como imagen.
 - **Submodelo y filtros**: salida de `Convolucion_1` y sus 32 kernels (8 filas × 4 columnas).
 - **Regresión** y **Series de tiempo**: los modelos de la clase, con botón para reentrenar.
-- **Agentes**: preguntas sobre un PDF (LLM solo, agente clásico, RAG, Agentic RAG) y agente de pandas.
+- **Agentes**: preguntas sobre un PDF con un RAG con arnés (responde solo con lo que dice el documento; si no está, dice que no tiene información) y agente de pandas.
 
 | Archivo | Función |
 |---|---|
