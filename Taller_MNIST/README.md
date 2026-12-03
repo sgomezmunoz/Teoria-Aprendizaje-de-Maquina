@@ -21,6 +21,8 @@ Esta carpeta tiene dos partes separadas:
 `Proyecto_Local/PROYECTO_LOCAL.py` abre en el navegador una interfaz con estas pestañas:
 
 - **Red densa**, **Red convolucional** y **Comparativa**: reconocen un dígito subido como imagen.
+  La pestaña **Red convolucional** también muestra, para ese dígito, los 32 mapas de
+  características de `Convolucion_1` y los 32 filtros usados (8 filas × 4 columnas).
 - **Submodelo y filtros**: salida de `Convolucion_1` y sus 32 kernels (8 filas × 4 columnas).
 - **Regresión** y **Series de tiempo**: los modelos de la clase, con botón para reentrenar.
 - **Agentes**: preguntas sobre un PDF con un RAG con arnés (responde solo con lo que dice el documento; si no está, dice que no tiene información) y agente de pandas.

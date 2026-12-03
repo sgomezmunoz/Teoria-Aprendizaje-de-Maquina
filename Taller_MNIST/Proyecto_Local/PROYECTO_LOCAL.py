@@ -240,18 +240,9 @@ def kernels_convolucion_1(modelo_cnn):
 
 
 def mapas_convolucion_1(submodelo, img28):
-    """Salida de la primera convolución: un mapa 28x28 por cada uno de los 32 filtros,
-    acomodados en una cuadrícula de 8 filas x 4 columnas."""
-    mapas = submodelo.predict(img28.reshape(1, 28, 28, 1).astype("float32"), verbose=0)[0]
-    sep = 2
-    mosaico = np.full((FILAS * (28 + sep) - sep, COLUMNAS * (28 + sep) - sep), 255, "uint8")
-    for k in range(mapas.shape[-1]):
-        m = mapas[:, :, k]
-        m = (m / m.max() * 255) if m.max() > 0 else m
-        f, c = divmod(k, COLUMNAS)
-        y, x = f * (28 + sep), c * (28 + sep)
-        mosaico[y:y + 28, x:x + 28] = m.astype("uint8")
-    return np.kron(mosaico, np.ones((3, 3), dtype="uint8"))
+    """Salida de la primera convolución para una imagen: forma (28, 28, 32),
+    un mapa de características 28x28 por cada uno de los 32 filtros."""
+    return submodelo.predict(img28.reshape(1, 28, 28, 1).astype("float32"), verbose=0)[0]
 
 
 def figura_8x4(arreglos, titulo):
@@ -303,13 +294,14 @@ def crear_interfaz(modelos):
         img28 = preprocesar(imagen)
         return predecir_denso(denso["modelo"], img28), ampliar(img28)
 
-    @con_errores(3)
+    @con_errores(4)
     def pestana_cnn(imagen):
         img28 = preprocesar(imagen)
         return (
             predecir_cnn(cnn["modelo"], img28),
             ampliar(img28),
-            mapas_convolucion_1(submodelo, img28),
+            figura_8x4(mapas_convolucion_1(submodelo, img28), "Salida de Convolucion_1 (tu número)"),
+            figura_kernels,
         )
 
     def pestana_submodelo(indice):
@@ -394,8 +386,10 @@ def crear_interfaz(modelos):
                     with gr.Column():
                         lbl_c = gr.Label(num_top_classes=10, label="Predicción (probabilidad por clase)")
                         vista_c = gr.Image(label="Lo que ve el modelo (28x28, ampliado)")
-                mapas_c = gr.Image(label="Salida de Convolucion_1: los 32 mapas de características")
-                img_c.change(pestana_cnn, img_c, [lbl_c, vista_c, mapas_c])
+                with gr.Row():
+                    mapas_c = gr.Plot(label="Salida de Convolucion_1: 32 mapas de características (8x4)")
+                    kernels_c = gr.Plot(label="Kernels de Convolucion_1: 32 filtros usados (8x4)")
+                img_c.change(pestana_cnn, img_c, [lbl_c, vista_c, mapas_c, kernels_c])
 
             with gr.Tab("Comparativa"):
                 gr.Markdown("Una sola imagen, evaluada por las dos redes.\n\n" + tabla_modelos)
